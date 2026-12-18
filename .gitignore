@@ -31,6 +31,9 @@ aerovision-*.tar
 .env
 .envrc
 
+# Extra SSH public keys baked into firmware (see config/rpi0_2.exs)
+/authorized_keys
+
 # Editor
 .elixir_ls/
 .vscode/

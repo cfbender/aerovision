@@ -59,7 +59,7 @@ wlan0_boot_config =
 
 # SSH access for debugging — reads your local public key at build time.
 # Supports id_ed25519, id_rsa, id_ecdsa (whichever exists).
-ssh_pub_key =
+build_machine_ssh_key =
   ~w(id_ed25519 id_rsa id_ecdsa)
   |> Enum.map(&Path.join([System.user_home!(), ".ssh", &1 <> ".pub"]))
   |> Enum.find_value(fn path ->
@@ -69,68 +69,35 @@ ssh_pub_key =
     end
   end)
 
+# Additional keys allowed to SSH in, regardless of which machine builds the
+# firmware: one public key per line in `authorized_keys` at the project root
+# (gitignored, like .env). Blank lines and # comments are ignored.
+extra_ssh_keys =
+  case File.read(Path.join(File.cwd!(), "authorized_keys")) do
+    {:ok, contents} ->
+      contents
+      |> String.split("\n", trim: true)
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
+
+    {:error, _reason} ->
+      []
+  end
+
+ssh_authorized_keys = Enum.uniq(List.wrap(build_machine_ssh_key) ++ extra_ssh_keys)
+
+# Listen on IPv6 and IPv4 (dual-stack) so the web UI stays reachable over
+# link-local IPv6 when there is no IPv4 lease. Keep in sync with prod.exs.
 config :aerovision, AeroVisionWeb.Endpoint,
   url: [host: "aerovision.local"],
-  http: [ip: {0, 0, 0, 0}, port: 80],
+  http: [
+    ip: {0, 0, 0, 0, 0, 0, 0, 0},
+    port: 80,
+    thousand_island_options: [transport_options: [ipv6_v6only: false]]
+  ],
   check_origin: false,
   server: true,
   secret_key_base: "target_secret_base_generate_with_mix_phx_gen_secret_at_least_64_bytes"
-
-config :logger, backends: [RingLogger]
-
-# Configure mDNS — exclude usb0 so its 172.31.x.x address is never announced.
-# if_monitor is intentionally omitted: mdns_lite auto-detects VintageNet.
-config :mdns_lite,
-  hosts: [:hostname, "aerovision"],
-  ttl: 120,
-  excluded_ifnames: ["lo0", "lo", "ppp0", "wwan0", "usb0", "__unknown"],
-  services: [
-    %{
-      protocol: "http",
-      transport: "tcp",
-      port: 80
-    }
-  ]
-
-# Disable unnecessary kernel features
-config :nerves, :firmware, rootfs_overlay: "rootfs_overlay", fwup_conf: "fwup.conf"
-
-config :nerves_runtime, :kernel, use_system_registry: false
-
-config :nerves_time, :servers, [
-  "0.pool.ntp.org",
-  "1.pool.ntp.org",
-  "2.pool.ntp.org",
-  "3.pool.ntp.org"
-]
-
-# Prevent Phoenix from starting the CodeReloader MixListener during compilation.
-# Phoenix 1.8 registers it as a Mix.PubSub listener which fails on Nerves because
-# Phoenix.CodeReloader is a dev-only module not compiled into the target.
-config :phoenix, :plug_init_mode, :runtime
-
-# Use shoehorn to start the main application
-config :shoehorn,
-  init: [:nerves_runtime, :nerves_pack, :nerves_time],
-  app: Mix.Project.config()[:app]
-
-# VintageNet boot config — wlan0 includes baked-in credentials when available
-# so the brcmfmac driver can connect to WiFi immediately without a runtime
-# reconfiguration step. Falls back to AP setup mode if no credentials found.
-config :vintage_net,
-  regulatory_domain: "US",
-  config: [
-    {"usb0", %{type: VintageNetDirect}},
-    {"eth0", %{type: VintageNetEthernet, ipv4: %{method: :dhcp}}},
-    {"wlan0", wlan0_boot_config}
-  ]
-
-if ssh_pub_key do
-  config :nerves_ssh, authorized_keys: [ssh_pub_key]
-else
-  Mix.shell().info("Warning: no SSH public key found — nerves_ssh will be disabled")
-  config :nerves_ssh, authorized_keys: []
-end
 
 # Display settings tuned for the Pi Zero 2 W (BCM2710A1) + SEENGREAT HAT +
 # 64×64 1/32-scan HUB75 panel.
@@ -177,3 +144,81 @@ config :aerovision, :display,
   pwm_lsb_nanoseconds: 50,
   pwm_dither_bits: 0,
   show_refresh_rate: false
+
+# RingLogger lives in RAM and is lost on reboot. Also write :notice and above
+# (including every deliberate reboot's reason) to the app data partition,
+# rotating at 256 KB with 4 compressed old files, so the reason for the last
+# crash or reboot can be read after the device restarts:
+#
+#     File.read!("/data/aerovision/logs/aerovision.log") |> IO.puts()
+#
+# AeroVision.Application installs it with Logger.add_handlers(:aerovision).
+config :aerovision, :logger, [
+  {:handler, :persistent_log, :logger_std_h,
+   %{
+     level: :notice,
+     config: %{
+       file: ~c"/data/aerovision/logs/aerovision.log",
+       max_no_bytes: 256_000,
+       max_no_files: 4,
+       compress_on_rotate: true,
+       filesync_repeat_interval: 5_000
+     },
+     formatter: Logger.Formatter.new(format: "$date $time [$level] $message\n")
+   }}
+]
+
+config :logger, backends: [RingLogger]
+
+# Configure mDNS — exclude usb0 so its 172.31.x.x address is never announced.
+# if_monitor is intentionally omitted: mdns_lite auto-detects VintageNet.
+config :mdns_lite,
+  hosts: [:hostname, "aerovision"],
+  ttl: 120,
+  excluded_ifnames: ["lo0", "lo", "ppp0", "wwan0", "usb0", "__unknown"],
+  services: [
+    %{
+      protocol: "http",
+      transport: "tcp",
+      port: 80
+    }
+  ]
+
+# Disable unnecessary kernel features
+config :nerves, :firmware, rootfs_overlay: "rootfs_overlay", fwup_conf: "fwup.conf"
+
+config :nerves_runtime, :kernel, use_system_registry: false
+
+if ssh_authorized_keys == [] do
+  Mix.shell().info("Warning: no SSH public key found — nerves_ssh will be disabled")
+end
+
+config :nerves_ssh, authorized_keys: ssh_authorized_keys
+
+config :nerves_time, :servers, [
+  "0.pool.ntp.org",
+  "1.pool.ntp.org",
+  "2.pool.ntp.org",
+  "3.pool.ntp.org"
+]
+
+# Prevent Phoenix from starting the CodeReloader MixListener during compilation.
+# Phoenix 1.8 registers it as a Mix.PubSub listener which fails on Nerves because
+# Phoenix.CodeReloader is a dev-only module not compiled into the target.
+config :phoenix, :plug_init_mode, :runtime
+
+# Use shoehorn to start the main application
+config :shoehorn,
+  init: [:nerves_runtime, :nerves_pack, :nerves_time],
+  app: Mix.Project.config()[:app]
+
+# VintageNet boot config — wlan0 includes baked-in credentials when available
+# so the brcmfmac driver can connect to WiFi immediately without a runtime
+# reconfiguration step. Falls back to AP setup mode if no credentials found.
+config :vintage_net,
+  regulatory_domain: "US",
+  config: [
+    {"usb0", %{type: VintageNetDirect}},
+    {"eth0", %{type: VintageNetEthernet, ipv4: %{method: :dhcp}}},
+    {"wlan0", wlan0_boot_config}
+  ]

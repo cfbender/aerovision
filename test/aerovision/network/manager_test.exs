@@ -364,4 +364,89 @@ defmodule AeroVision.Network.ManagerTest do
     # Mode should remain :ap, no crash
     assert Manager.current_mode() == :ap
   end
+
+  # ── no IPv4 while the link is up (lost DHCP lease) ──────────────────────────
+  # VintageNet keeps reporting :lan when the lease is lost but WiFi stays
+  # associated. These run the Manager as if on target so the real reboot path
+  # is taken, with Nerves.Runtime.reboot/0 stubbed to notify the test.
+
+  describe "on target, link up without IPv4" do
+    @describetag :capture_log
+    @no_ipv4_timeout_ms 100
+
+    setup do
+      Mimic.set_mimic_global()
+      test_pid = self()
+      Mimic.stub(Nerves.Runtime, :reboot, fn -> send(test_pid, :rebooted) end)
+
+      previous_target = Application.get_env(:aerovision, :target)
+      Application.put_env(:aerovision, :target, :rpi0_2)
+      Application.put_env(:aerovision, :no_ipv4_timeout_ms, @no_ipv4_timeout_ms)
+
+      on_exit(fn ->
+        Application.put_env(:aerovision, :target, previous_target)
+        Application.delete_env(:aerovision, :no_ipv4_timeout_ms)
+      end)
+
+      stop_supervised!(Manager)
+      Store.put(:wifi_ssid, "MyNetwork")
+      Store.put(:wifi_password, "secret123")
+      start_supervised!(Manager)
+
+      %{pid: GenServer.whereis(Manager)}
+    end
+
+    defp connection(pid, value), do: send(pid, {VintageNet, ["interface", "wlan0", "connection"], nil, value, %{}})
+
+    defp addresses(pid, addresses), do: send(pid, {VintageNet, ["interface", "wlan0", "addresses"], nil, addresses, %{}})
+
+    @ipv4 %{family: :inet, address: {192, 168, 1, 50}, prefix_length: 24}
+    @ipv6_link_local %{family: :inet6, address: {0xFE80, 0, 0, 0, 0, 0, 0, 1}, prefix_length: 64}
+
+    test ":lan without an IPv4 address reboots after the timeout", %{pid: pid} do
+      addresses(pid, [@ipv6_link_local])
+      connection(pid, :lan)
+
+      assert_receive {:network, :disconnected}
+      assert Manager.current_mode() == :disconnected
+      assert_receive :rebooted, @no_ipv4_timeout_ms * 5
+    end
+
+    test "losing the IPv4 address while connection stays :internet reboots", %{pid: pid} do
+      addresses(pid, [@ipv4, @ipv6_link_local])
+      connection(pid, :internet)
+      assert_receive {:network, :connected, "192.168.1.50"}
+      assert Manager.current_mode() == :infrastructure
+
+      addresses(pid, [@ipv6_link_local])
+
+      assert_receive {:network, :disconnected}
+      assert_receive :rebooted, @no_ipv4_timeout_ms * 5
+    end
+
+    test ":lan and :internet events without IPv4 do not cancel the recovery", %{pid: pid} do
+      connection(pid, :lan)
+      connection(pid, :internet)
+      connection(pid, :lan)
+
+      assert_receive :rebooted, @no_ipv4_timeout_ms * 5
+      assert Manager.current_mode() == :disconnected
+    end
+
+    test "an IPv4 lease arriving in time cancels the recovery", %{pid: pid} do
+      connection(pid, :lan)
+      addresses(pid, [@ipv4])
+
+      assert_receive {:network, :connected, "192.168.1.50"}
+      assert Manager.current_mode() == :infrastructure
+      refute_receive :rebooted, @no_ipv4_timeout_ms * 3
+    end
+
+    test "no IPv4 while WiFi is down leaves recovery to the disconnect timer", %{pid: pid} do
+      connection(pid, :disconnected)
+      addresses(pid, [])
+
+      refute_receive :rebooted, @no_ipv4_timeout_ms * 3
+    end
+  end
 end

@@ -12,6 +12,12 @@ defmodule AeroVision.Application do
 
   @impl true
   def start(_type, _args) do
+    # Persisted on-disk log handler from `config :aerovision, :logger` (target only).
+    # A failure here must not stop the app from booting.
+    with {:error, reason} <- Logger.add_handlers(:aerovision) do
+      Logger.error("[AeroVision] Could not start persisted log: #{inspect(reason)}")
+    end
+
     opts = [strategy: :one_for_one, name: AeroVision.Supervisor]
 
     children =
@@ -64,7 +70,8 @@ defmodule AeroVision.Application do
   end
 
   defp log_boot_info do
-    Logger.info("""
+    # :notice so each boot is marked in the persisted log.
+    Logger.notice("""
     [AeroVision] ======================================
     [AeroVision] Booted — v#{Application.spec(:aerovision, :vsn)}
     [AeroVision] Target: #{Application.get_env(:aerovision, :target, :host)}

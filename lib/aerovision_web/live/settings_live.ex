@@ -272,7 +272,7 @@ defmodule AeroVisionWeb.SettingsLive do
     if on_target?() do
       spawn(fn ->
         Process.sleep(500)
-        Nerves.Runtime.reboot()
+        AeroVision.Power.reboot("requested from the settings page")
       end)
     end
 

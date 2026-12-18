@@ -9,6 +9,10 @@ defmodule AeroVision.Network.Manager do
   - If no credentials exist, immediately enters AP mode (`"AeroVision-Setup-XXXX"` per device).
   - Monitors connection state; reboots after 60 s of disconnection so VintageNet
     gets a clean driver state and retries the stored credentials on next boot.
+  - Treats a link that is up (`:lan`/`:internet`) without an IPv4 address the
+    same way: VintageNet keeps reporting `:lan` when the DHCP lease is lost but
+    WiFi stays associated, and udhcpc may never retry, so after 60 s without
+    IPv4 the device reboots.
   - AP mode is entered when no credentials exist, when `wifi_force_ap` is set,
     or via `force_ap_mode/0` (e.g. long-press of physical button).
   - Responds to external triggers: `force_ap_mode/0`, `connect_wifi/2`.
@@ -19,6 +23,7 @@ defmodule AeroVision.Network.Manager do
   use GenServer
 
   alias AeroVision.Config.Store
+  alias AeroVision.Power
 
   require Logger
 
@@ -32,6 +37,7 @@ defmodule AeroVision.Network.Manager do
   @ap_dhcp_end "192.168.24.200"
   @ap_max_leases 128
   @reconnect_timeout_ms 60_000
+  @no_ipv4_timeout_ms 60_000
 
   # ---------------------------------------------------------------------------
   # Client API
@@ -168,8 +174,10 @@ defmodule AeroVision.Network.Manager do
       :ok = VintageNet.deconfigure("usb0")
     end
 
-    # Subscribe to VintageNet connection-state changes
+    # Subscribe to VintageNet connection-state and address changes. A lost DHCP
+    # lease shows up only in "addresses"; "connection" can stay :lan.
     vintage_net_subscribe(["interface", @interface, "connection"])
+    vintage_net_subscribe(["interface", @interface, "addresses"])
 
     ssid = Store.get(:wifi_ssid)
     password = Store.get(:wifi_password)
@@ -195,7 +203,11 @@ defmodule AeroVision.Network.Manager do
           configure_infrastructure(ssid, password)
         end
 
-        %{mode: :infrastructure, reconnect_timer: nil, ssid: ssid}
+        state = %{link_state() | mode: :infrastructure, ssid: ssid}
+
+        # Associated at boot but no lease (yet): start the no-IPv4 countdown now,
+        # since no further event may ever arrive if udhcpc is stuck.
+        if link_up?(state) and is_nil(state.ipv4), do: handle_link_up(state), else: state
       else
         if force_ap do
           Logger.info("[Network.Manager] wifi_force_ap enabled — starting in AP mode")
@@ -217,7 +229,7 @@ defmodule AeroVision.Network.Manager do
         end
 
         broadcast_ap_mode()
-        %{mode: :ap, reconnect_timer: nil, ssid: nil}
+        %{link_state() | mode: :ap}
       end
 
     {:ok, state}
@@ -289,8 +301,27 @@ defmodule AeroVision.Network.Manager do
   @impl true
   def handle_info({VintageNet, ["interface", @interface, "connection"], _old, new_value, _meta}, state) do
     Logger.info("[Network.Manager] Connection event on #{@interface}: #{inspect(new_value)}")
-    state = handle_connection_change(new_value, state)
+    state = handle_connection_change(new_value, %{state | connection: new_value})
     {:noreply, state}
+  end
+
+  @impl true
+  def handle_info({VintageNet, ["interface", @interface, "addresses"], _old, addresses, _meta}, state) do
+    case ipv4_address(addresses) do
+      ipv4 when ipv4 == state.ipv4 ->
+        {:noreply, state}
+
+      ipv4 ->
+        Logger.notice("[Network.Manager] #{@interface} IPv4 address changed: #{inspect(state.ipv4)} -> #{inspect(ipv4)}")
+
+        state = %{state | ipv4: ipv4}
+
+        if state.mode != :ap and link_up?(state) do
+          {:noreply, handle_link_up(state)}
+        else
+          {:noreply, state}
+        end
+    end
   end
 
   # Ignore config store changes — WiFi connections are initiated explicitly via
@@ -304,18 +335,15 @@ defmodule AeroVision.Network.Manager do
   # Reboot to cleanly apply new WiFi credentials (brcmfmac AP→STA workaround)
   @impl true
   def handle_info(:reboot_for_wifi, state) do
-    Logger.info("[Network.Manager] Rebooting to apply WiFi config for SSID: #{state.ssid}")
-    Nerves.Runtime.reboot()
+    Power.reboot("[Network.Manager] applying WiFi config for SSID: #{state.ssid}")
     {:noreply, state}
   end
 
   # Reboot to cleanly apply forced AP mode (brcmfmac STA→AP workaround)
   @impl true
   def handle_info(:reboot_for_ap, state) do
-    Logger.info("[Network.Manager] Rebooting to apply forced AP mode")
-
     if on_target?() do
-      Nerves.Runtime.reboot()
+      Power.reboot("[Network.Manager] applying forced AP mode")
     end
 
     {:noreply, state}
@@ -324,20 +352,13 @@ defmodule AeroVision.Network.Manager do
   # Reconnect timer fired — still disconnected; reboot to retry WiFi with a clean driver state
   @impl true
   def handle_info(:reconnect_timeout, state) do
-    Logger.warning("[Network.Manager] Reconnect timeout — rebooting to retry WiFi")
+    recover("WiFi disconnected for #{@reconnect_timeout_ms}ms", state)
+  end
 
-    if on_target?() do
-      Nerves.Runtime.reboot()
-    else
-      ssid = Store.get(:wifi_ssid)
-      password = Store.get(:wifi_password)
-
-      if credentials_present?(ssid, password) do
-        configure_infrastructure(ssid, password)
-      end
-    end
-
-    {:noreply, %{state | reconnect_timer: nil}}
+  # Link stayed up without an IPv4 address (lost or never obtained DHCP lease)
+  @impl true
+  def handle_info(:no_ipv4_timeout, state) do
+    recover("no IPv4 address on #{@interface} for #{no_ipv4_timeout_ms()}ms", state)
   end
 
   # Ignore any other messages (e.g. PubSub broadcasts we subscribe to but don't handle)
@@ -349,6 +370,24 @@ defmodule AeroVision.Network.Manager do
   # ---------------------------------------------------------------------------
   # Private helpers
   # ---------------------------------------------------------------------------
+
+  # Reboot to retry WiFi and DHCP with a clean driver state. On host, re-apply
+  # the infrastructure config instead.
+  defp recover(reason, state) do
+    if on_target?() do
+      Power.reboot("[Network.Manager] #{reason}")
+    else
+      Logger.warning("[Network.Manager] #{reason} — reconfiguring WiFi")
+      ssid = Store.get(:wifi_ssid)
+      password = Store.get(:wifi_password)
+
+      if credentials_present?(ssid, password) do
+        configure_infrastructure(ssid, password)
+      end
+    end
+
+    {:noreply, %{state | reconnect_timer: nil}}
+  end
 
   defp credentials_present?(ssid, password) do
     is_binary(ssid) and ssid != "" and is_binary(password) and password != ""
@@ -409,36 +448,16 @@ defmodule AeroVision.Network.Manager do
 
   # --- Connection change handling ---------------------------------------------
 
-  defp handle_connection_change(:internet, state) do
+  defp handle_connection_change(connection, state) when connection in [:internet, :lan] do
     case state.mode do
       :ap ->
         # AP mode may report :internet/:lan for local interface activity.
         # Stay in AP mode and ignore these as infrastructure transitions.
-        Logger.debug("[Network.Manager] :internet event while in AP mode — ignoring")
+        Logger.debug("[Network.Manager] #{inspect(connection)} event while in AP mode — ignoring")
         state
 
       _ ->
-        Logger.info("[Network.Manager] Connected to internet")
-        state = cancel_reconnect_timer(state)
-        ip = fetch_ip()
-        broadcast_connected(ip)
-        %{state | mode: :infrastructure}
-    end
-  end
-
-  defp handle_connection_change(:lan, state) do
-    case state.mode do
-      :ap ->
-        # AP mode's own LAN state is expected. Don't mutate mode.
-        Logger.debug("[Network.Manager] :lan event while in AP mode — ignoring")
-        state
-
-      _ ->
-        Logger.info("[Network.Manager] Connected to LAN (no internet)")
-        state = cancel_reconnect_timer(state)
-        ip = fetch_ip()
-        broadcast_connected(ip)
-        %{state | mode: :infrastructure}
+        handle_link_up(state)
     end
   end
 
@@ -460,6 +479,53 @@ defmodule AeroVision.Network.Manager do
   defp handle_connection_change(other, state) do
     Logger.debug("[Network.Manager] Unhandled connection value: #{inspect(other)}")
     state
+  end
+
+  # The link is up (:lan/:internet) outside AP mode. Only an IPv4 address
+  # counts as connected: without one, keep (or start) the recovery timer.
+  defp handle_link_up(%{ipv4: nil} = state) do
+    if state.mode != :disconnected do
+      Phoenix.PubSub.broadcast(@pubsub, @topic, {:network, :disconnected})
+    end
+
+    state =
+      if state.reconnect_timer do
+        Logger.warning("[Network.Manager] Link up without IPv4 — recovery timer already running")
+        state
+      else
+        timeout = no_ipv4_timeout_ms()
+        Logger.warning("[Network.Manager] Link up without IPv4 — rebooting in #{timeout}ms unless a lease arrives")
+        %{state | reconnect_timer: Process.send_after(self(), :no_ipv4_timeout, timeout)}
+      end
+
+    %{state | mode: :disconnected}
+  end
+
+  defp handle_link_up(state) do
+    Logger.info("[Network.Manager] Connected (#{inspect(state.connection)}) with IPv4 #{state.ipv4}")
+    state = cancel_reconnect_timer(state)
+    broadcast_connected(state.ipv4)
+    %{state | mode: :infrastructure}
+  end
+
+  defp link_up?(state), do: state.connection in [:lan, :internet]
+
+  # Initial state, with the current link status from VintageNet on target.
+  # On host there is no VintageNet, so assume a working loopback address.
+  defp link_state do
+    {connection, ipv4} =
+      if on_target?() do
+        {vintage_net_get(["interface", @interface, "connection"]),
+         ipv4_address(vintage_net_get(["interface", @interface, "addresses"]))}
+      else
+        {nil, "127.0.0.1"}
+      end
+
+    %{mode: nil, reconnect_timer: nil, ssid: nil, connection: connection, ipv4: ipv4}
+  end
+
+  defp no_ipv4_timeout_ms do
+    Application.get_env(:aerovision, :no_ipv4_timeout_ms, @no_ipv4_timeout_ms)
   end
 
   defp cancel_reconnect_timer(%{reconnect_timer: nil} = state), do: state
@@ -525,25 +591,20 @@ defmodule AeroVision.Network.Manager do
 
   defp fetch_ip do
     if on_target?() do
-      case vintage_net_get(["interface", @interface, "addresses"]) do
-        addresses when is_list(addresses) ->
-          addresses
-          |> Enum.find(&ipv4?/1)
-          |> case do
-            %{address: addr} -> to_string(:inet.ntoa(addr))
-            nil -> nil
-          end
-
-        _ ->
-          nil
-      end
+      ipv4_address(vintage_net_get(["interface", @interface, "addresses"]))
     else
       "127.0.0.1"
     end
   end
 
-  defp ipv4?(%{family: :inet}), do: true
-  defp ipv4?(_), do: false
+  defp ipv4_address(addresses) when is_list(addresses) do
+    Enum.find_value(addresses, fn
+      %{family: :inet, address: addr} -> to_string(:inet.ntoa(addr))
+      _ -> nil
+    end)
+  end
+
+  defp ipv4_address(_), do: nil
 
   # --- PubSub broadcasts -------------------------------------------------------
 

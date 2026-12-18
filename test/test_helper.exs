@@ -9,6 +9,7 @@ Mimic.copy(AeroVision.Network.Manager)
 Mimic.copy(AeroVision.Display.Driver)
 Mimic.copy(AeroVision.Flight.Tracker)
 Mimic.copy(AeroVision.Cache)
+Mimic.copy(Nerves.Runtime)
 
 ExUnit.start()
 
