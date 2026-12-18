@@ -69,17 +69,6 @@ defmodule AeroVision.Display.Driver do
       alive: alive
     }
 
-    host? = Application.get_env(:aerovision, :target, :host) == :host
-
-    if alive and not host? do
-      # Disable the Linux RT scheduler throttle after the hzeller library
-      # has initialized. hzeller's DisableRealtimeThrottling() writes 990000
-      # during NewMatrix(), which throttles the refresh thread for 10ms every
-      # second causing a visible blink. We override it to -1 (no throttle)
-      # after a short delay to ensure the library has finished init.
-      Process.send_after(self(), :disable_rt_throttle, 2_000)
-    end
-
     {:ok, state}
   end
 
@@ -204,21 +193,6 @@ defmodule AeroVision.Display.Driver do
       Logger.warning("[Display.Driver] led_driver binary not found — staying in no-op mode")
       {:noreply, state}
     end
-  end
-
-  # --- RT throttle disable -----------------------------------------------------
-
-  @impl true
-  def handle_info(:disable_rt_throttle, state) do
-    case File.write("/proc/sys/kernel/sched_rt_runtime_us", "-1") do
-      :ok ->
-        Logger.info("[Display.Driver] Disabled RT scheduler throttle (sched_rt_runtime_us = -1)")
-
-      {:error, reason} ->
-        Logger.warning("[Display.Driver] Could not disable RT scheduler throttle: #{inspect(reason)}")
-    end
-
-    {:noreply, state}
   end
 
   # --- Catch-all ---------------------------------------------------------------

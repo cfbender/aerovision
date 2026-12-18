@@ -30,6 +30,10 @@ struct RGBLedMatrix* new_matrix(int rows, int cols, int chain, int parallel,
     opts.pwm_lsb_nanoseconds      = pwm_lsb_nanoseconds;
     opts.pwm_dither_bits          = pwm_dither_bits;
     opts.show_refresh_rate        = show_refresh_rate;
+    // Sleep (nanosleep) instead of busy waiting out the rest of a frame
+    // capped by limit_refresh_rate_hz, so the kernel threads on the refresh
+    // thread's CPU get to run.
+    opts.disable_busy_waiting     = 1;
 
     struct RGBLedRuntimeOptions rt_opts;
     memset(&rt_opts, 0, sizeof(rt_opts));

@@ -6,6 +6,11 @@
 ## Cookie for distributed Erlang (not used, but required by OTP)
 -setcookie aerovision_cookie
 
+## Enable heart so nerves_heart pets the hardware watchdog. If the VM or the
+## kernel wedges and heart stops being serviced, the watchdog reboots the
+## device instead of leaving it hung until someone power-cycles it.
+-heart -env HEART_BEAT_TIMEOUT 30
+
 ## Use the interactive shell via IEx on the console UART
 -noshell
 -user elixir

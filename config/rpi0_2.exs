@@ -129,8 +129,15 @@ config :aerovision, AeroVisionWeb.Endpoint,
 #   and the printf() adds unnecessary overhead (float formatting + stdio mutex
 #   + write syscall) on every frame of the real-time refresh thread.
 #
-# limit_refresh_hz: 0 — no cap; let the library run as fast as it can.
-#   Testing showed uncapped refresh works better than a fixed ceiling.
+# limit_refresh_hz: 200 — must stay below the panel's natural refresh rate.
+#   hzeller runs its refresh thread at SCHED_FIFO 99 pinned to CPU3. On this
+#   PREEMPT_RT kernel, CPU3's RCU (rcuc/3) and irq_work kthreads run at
+#   SCHED_FIFO 1, so an uncapped thread that never sleeps starves them: RCU
+#   grace periods stall for minutes, every synchronize_rcu()/synchronize_net()
+#   caller (DHCP raw sockets, address/route changes, CMA allocations) hangs,
+#   and the device loses its network. The led_driver sleeps out the rest of
+#   each capped frame with nanosleep (busy waiting is disabled) so CPU3's
+#   kernel threads get to run every frame.
 config :aerovision, :display,
   rows: 64,
   cols: 64,
@@ -139,7 +146,7 @@ config :aerovision, :display,
   gpio_mapping: "regular",
   brightness: 80,
   slowdown_gpio: 1,
-  limit_refresh_hz: 0,
+  limit_refresh_hz: 200,
   pwm_bits: 7,
   pwm_lsb_nanoseconds: 50,
   pwm_dither_bits: 0,
